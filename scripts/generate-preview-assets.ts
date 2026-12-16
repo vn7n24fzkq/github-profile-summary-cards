@@ -24,6 +24,7 @@ function render(card: string, theme: string, animation?: AnimationName): string 
 const THEME_TABLE = [
     'default',
     '2077',
+    'arirang',
     'dracula',
     'github',
     'github_dark',
