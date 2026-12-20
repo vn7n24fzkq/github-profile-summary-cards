@@ -107,6 +107,19 @@ describe('gateway-timeout classification', () => {
         20000
     );
 
+    it('off Vercel, a client timeout (stalled connection) is not treated as "too expensive"', async () => {
+        const mock = new MockAdapter(axios);
+        mock.onPost('https://api.github.com/graphql').timeout();
+        try {
+            const err = await request({}, {query: '{x}'}).catch(e => e);
+            expect(err.code).toBe('ECONNABORTED');
+            expect(err.isGatewayTimeout).toBeUndefined();
+            expect(isTooExpensive(err)).toBe(false);
+        } finally {
+            mock.restore();
+        }
+    }, 20000);
+
     it('leaves a 404 untouched — a missing resource is not a gateway timeout', async () => {
         const mock = new MockAdapter(axios);
         mock.onPost('https://api.github.com/graphql').reply(404, {});

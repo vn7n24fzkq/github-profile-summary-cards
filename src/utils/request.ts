@@ -107,7 +107,7 @@ export default async function request(header: any, data: any): Promise<any> {
         }
         return await rawRequest(header, data);
     } catch (err) {
-        throw asGatewayTimeout(err);
+        throw asGatewayTimeout(err, Boolean(process.env.VERCEL));
     } finally {
         releaseGithubSlot();
     }
@@ -191,15 +191,18 @@ async function sendWithinDeadline(send: (timeoutMs: number) => Promise<any>): Pr
 // incident logging that keys off the HTTP status stays searchable when a fallback
 // doesn't rescue the timeout. Anything else (rate limits, 4xx, real network
 // errors) is returned untouched.
-function asGatewayTimeout(err: any): any {
+function asGatewayTimeout(err: any, underDeadlinePolicy: boolean): any {
     const status = err?.response?.status;
-    if (err?.isAxiosError && (isGatewayTimeoutStatus(status) || isClientTimeout(err))) {
+    // A client timeout only means "too expensive" under the Vercel deadline
+    // policy (~10s, matching GitHub's own cutoff). Off Vercel the 60s
+    // timeout means a stalled connection, which keeps its old meaning: rethrow.
+    if (err?.isAxiosError && (isGatewayTimeoutStatus(status) || (underDeadlinePolicy && isClientTimeout(err)))) {
         (err as GraphQLError).isGatewayTimeout = true;
     }
     return err;
 }
 
-// Our own client timeout (Vercel policy) is the same signal as GitHub's 502
+// Our own Vercel-policy client timeout is the same signal as GitHub's 502
 // after ~10s: the query is too heavy to finish in time — narrow it.
 function isClientTimeout(err: any): boolean {
     return !err?.response && (err?.code === 'ECONNABORTED' || err?.code === 'ETIMEDOUT');
