@@ -1,4 +1,8 @@
-import {getProductiveTime} from '../../src/github-api/productive-time';
+import {
+    getProductiveTime,
+    PRODUCTIVE_TIME_FULL_SHAPE,
+    PRODUCTIVE_TIME_NARROW_SHAPE
+} from '../../src/github-api/productive-time';
 import axios from 'axios';
 import MockAdapter from 'axios-mock-adapter';
 const mock = new MockAdapter(axios);
@@ -97,5 +101,31 @@ describe('github api for productive time', () => {
         await expect(
             getProductiveTime('user-b', '2026-10-20T00:00:00Z', '2025-10-20T00:00:00Z', 'token')
         ).rejects.toMatchObject({isRateLimit: true});
+    });
+    it('falls back to the narrow sample when the full query is too expensive', async () => {
+        const shapes: Array<{maxRepos: number; perRepo: number}> = [];
+        mock.onPost('https://api.github.com/graphql').replyOnce(200, {data: {user: {id: 'MDQ6VXNlcjE='}}});
+        mock.onPost('https://api.github.com/graphql').replyOnce(config => {
+            const {maxRepos, perRepo} = JSON.parse(config.data).variables;
+            shapes.push({maxRepos, perRepo});
+            return [200, {errors: [{message: 'Resource limits for this query exceeded.'}]}];
+        });
+        mock.onPost('https://api.github.com/graphql').replyOnce(config => {
+            const {maxRepos, perRepo} = JSON.parse(config.data).variables;
+            shapes.push({maxRepos, perRepo});
+            return [200, groupedResponse()];
+        });
+        const result = await getProductiveTime('user-narrow', '2026-10-20T00:00:00Z', '2025-10-20T00:00:00Z', 'token');
+        expect(shapes).toEqual([PRODUCTIVE_TIME_FULL_SHAPE, PRODUCTIVE_TIME_NARROW_SHAPE]);
+        expect(result.productiveDate).toHaveLength(3);
+    });
+
+    it('does not fall back on a non-cost error', async () => {
+        mock.onPost('https://api.github.com/graphql').replyOnce(200, {data: {user: {id: 'MDQ6VXNlcjE='}}});
+        mock.onPost('https://api.github.com/graphql').replyOnce(200, {errors: [{type: 'NOT_FOUND', message: 'nope'}]});
+        await expect(
+            getProductiveTime('user-nofallback', '2026-10-20T00:00:00Z', '2025-10-20T00:00:00Z', 'token')
+        ).rejects.toThrow('nope');
+        expect(mock.history.post).toHaveLength(2);
     });
 });

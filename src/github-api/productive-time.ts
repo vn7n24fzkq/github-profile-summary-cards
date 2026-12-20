@@ -1,4 +1,4 @@
-import request, {assertNoGraphQLErrors} from '../utils/request';
+import request, {assertNoGraphQLErrors, isTooExpensive} from '../utils/request';
 import {withDataCache} from '../utils/data-cache';
 
 export class ProfuctiveTime {
@@ -44,15 +44,15 @@ const fetcher = (token: string, variables: any) => {
         },
         {
             query: `
-      query ProductiveTime($login: String!,$userId: ID!,$until: GitTimestamp!,$since: GitTimestamp!,$from: DateTime!,$to: DateTime!) {
+      query ProductiveTime($login: String!,$userId: ID!,$until: GitTimestamp!,$since: GitTimestamp!,$from: DateTime!,$to: DateTime!,$maxRepos: Int!,$perRepo: Int!) {
         user(login: $login) {
           contributionsCollection(from: $from, to: $to){
-            commitContributionsByRepository(maxRepositories:50) {
+            commitContributionsByRepository(maxRepositories: $maxRepos) {
               repository {
                 defaultBranchRef {
                   target {
                     ... on Commit {
-                      history(first: 50,since: $since,until: $until,author:{id:$userId}) {
+                      history(first: $perRepo,since: $since,until: $until,author:{id:$userId}) {
                         edges {
                           node {
                             message
@@ -78,6 +78,16 @@ const fetcher = (token: string, variables: any) => {
         }
     );
 };
+
+// Query shape: 50 repos x 50 commits each is the full sample. For very active
+// accounts GitHub can't aggregate that inside its ~10s window and answers 502
+// (or the client timeout fires) — production 2026-12-20 showed exactly that on
+// this card, and unlike the other contribution cards it had no narrower
+// fallback, so the render could only fail. The narrow shape samples fewer repos
+// and commits; the hour histogram stays representative while the query cost
+// drops ~6x.
+export const PRODUCTIVE_TIME_FULL_SHAPE = {maxRepos: 50, perRepo: 50};
+export const PRODUCTIVE_TIME_NARROW_SHAPE = {maxRepos: 20, perRepo: 20};
 
 // get productive time
 export async function getProductiveTime(
@@ -109,16 +119,25 @@ export async function getProductiveTime(
         assertNoGraphQLErrors(userIdResponse, 'GetProductiveTime failed');
 
         const userId = userIdResponse.data.data.user.id;
-        const res = await fetcher(token, {
+        const variables = {
             login: username,
             userId: userId,
             until: until,
             since: since,
             from: since,
             to: until
-        });
-
-        assertNoGraphQLErrors(res, 'GetProductiveTime failed');
+        };
+        let res: any;
+        try {
+            res = await fetcher(token, {...variables, ...PRODUCTIVE_TIME_FULL_SHAPE});
+            assertNoGraphQLErrors(res, 'GetProductiveTime failed');
+        } catch (err) {
+            if (!isTooExpensive(err)) throw err;
+            // Too heavy for GitHub (resource limit, 502/504 or client
+            // timeout): retry once with the narrow sample.
+            res = await fetcher(token, {...variables, ...PRODUCTIVE_TIME_NARROW_SHAPE});
+            assertNoGraphQLErrors(res, 'GetProductiveTime (narrow) failed');
+        }
 
         const groups: Array<{name: string; nameWithOwner: string; dates: Date[]}> = [];
         res.data.data.user.contributionsCollection.commitContributionsByRepository.forEach(
