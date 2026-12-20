@@ -1,4 +1,5 @@
 import request, {assertNoGraphQLErrors, isTooExpensive, restRequest} from '../../src/utils/request';
+import {runWithRequestClock} from '../../src/utils/data-cache';
 import axios from 'axios';
 import MockAdapter from 'axios-mock-adapter';
 
@@ -207,5 +208,125 @@ describe('request timeout', () => {
         } finally {
             mock.restore();
         }
+    });
+});
+
+describe('Vercel deadline policy', () => {
+    // Shift Date.now() forward to simulate elapsed time without slow tests.
+    let offsetMs = 0;
+    let nowSpy: jest.SpyInstance;
+    const realNow = Date.now.bind(Date);
+    let mock: MockAdapter;
+
+    beforeEach(() => {
+        offsetMs = 0;
+        nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => realNow() + offsetMs);
+        process.env.VERCEL = '1';
+        mock = new MockAdapter(axios);
+    });
+    afterEach(() => {
+        nowSpy.mockRestore();
+        delete process.env.VERCEL;
+        mock.restore();
+    });
+
+    it('does not retry a slow 502 (GitHub says "too expensive") and flags it for the narrow fallback', async () => {
+        let calls = 0;
+        mock.onPost('https://api.github.com/graphql').reply(() => {
+            calls += 1;
+            offsetMs += 10000; // GitHub took ~10s before answering 502
+            return [502, {}];
+        });
+        const err = await request({}, {query: '{x}'}).catch(e => e);
+        expect(calls).toBe(1);
+        expect(err.isGatewayTimeout).toBe(true);
+        expect(err.response?.status).toBe(502);
+    });
+
+    it('retries a fast 502 blip exactly once', async () => {
+        let calls = 0;
+        mock.onPost('https://api.github.com/graphql').reply(() => {
+            calls += 1;
+            return calls === 1 ? [502, {}] : [200, {data: {ok: true}}];
+        });
+        const res = await request({}, {query: '{x}'});
+        expect(calls).toBe(2);
+        expect(res.data).toEqual({data: {ok: true}});
+    });
+
+    it('gives up after one retry even when both failures are fast', async () => {
+        let calls = 0;
+        mock.onPost('https://api.github.com/graphql').reply(() => {
+            calls += 1;
+            return [502, {}];
+        });
+        const err = await request({}, {query: '{x}'}).catch(e => e);
+        expect(calls).toBe(2);
+        expect(err.isGatewayTimeout).toBe(true);
+    });
+
+    it('never retries rate limits — token rotation handles those', async () => {
+        let calls = 0;
+        mock.onPost('https://api.github.com/graphql').reply(() => {
+            calls += 1;
+            return [429, {}];
+        });
+        const err = await request({}, {query: '{x}'}).catch(e => e);
+        expect(calls).toBe(1);
+        expect(err.response?.status).toBe(429);
+        expect(err.isGatewayTimeout).toBeUndefined();
+    });
+
+    it('sets a client timeout of at most 10s, capped by the remaining request budget', async () => {
+        const timeouts: Array<number | undefined> = [];
+        mock.onPost('https://api.github.com/graphql').reply(config => {
+            timeouts.push(config.timeout);
+            return [200, {data: {}}];
+        });
+        await runWithRequestClock(async () => {
+            await request({}, {query: '{x}'});
+            offsetMs += 20000; // 20s into the request: 6s of budget left
+            await request({}, {query: '{x}'});
+        });
+        expect(timeouts[0]).toBe(10000);
+        expect(timeouts[1]).toBeLessThanOrEqual(6000);
+        expect(timeouts[1]).toBeGreaterThan(5000);
+    });
+
+    it('flags a client timeout like a gateway timeout so callers narrow the query', async () => {
+        mock.onPost('https://api.github.com/graphql').timeout();
+        const err = await request({}, {query: '{x}'}).catch(e => e);
+        expect(err.code).toBe('ECONNABORTED');
+        expect(err.isGatewayTimeout).toBe(true);
+        expect(isTooExpensive(err)).toBe(true);
+    });
+
+    it('refuses to start a GitHub call once the request budget is spent', async () => {
+        let calls = 0;
+        mock.onPost('https://api.github.com/graphql').reply(() => {
+            calls += 1;
+            return [200, {data: {}}];
+        });
+        const err = await runWithRequestClock(async () => {
+            offsetMs += 25000; // 25s in: under the 2s minimum attempt window
+            return request({}, {query: '{x}'}).catch(e => e);
+        });
+        expect(calls).toBe(0);
+        expect(err.isDeadlineExceeded).toBe(true);
+        // Not "too expensive": callers must not fire another (narrow) query.
+        expect(isTooExpensive(err)).toBe(false);
+    });
+
+    it('applies the same policy to REST calls', async () => {
+        let calls = 0;
+        mock.onGet('https://api.github.com/users/x/repos').reply(config => {
+            calls += 1;
+            expect(config.timeout).toBe(10000);
+            offsetMs += 10000;
+            return [502, {}];
+        });
+        const err = await restRequest('t', '/users/x/repos').catch(e => e);
+        expect(calls).toBe(1);
+        expect(err.response?.status).toBe(502);
     });
 });
