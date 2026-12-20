@@ -4,6 +4,10 @@ import axios, {AxiosPromise} from 'axios';
 
 rax.attach();
 
+// Without a timeout axios waits forever on a stalled socket, which hangs the whole
+// action run (and the gate slot below) instead of failing and retrying.
+export const GITHUB_REQUEST_TIMEOUT_MS = 60_000;
+
 // An error thrown from the GraphQL layer, optionally flagged as a rate-limit so
 // callers can rotate to another token, or as a resource-limit rejection so
 // callers can retry with a cheaper query shape.
@@ -130,6 +134,7 @@ export async function restRequest(token: string, path: string, params?: Record<s
         return await axios({
             url: `https://api.github.com${path}`,
             method: 'get',
+            timeout: GITHUB_REQUEST_TIMEOUT_MS,
             headers: {
                 'User-Agent': 'github-profile-summary-cards',
                 Authorization: `bearer ${token}`,
@@ -160,6 +165,7 @@ function rawRequest(header: any, data: any): AxiosPromise<any> {
     return axios({
         url: 'https://api.github.com/graphql',
         method: 'post',
+        timeout: GITHUB_REQUEST_TIMEOUT_MS,
         headers: headersWithUA,
         data: data,
         raxConfig: {

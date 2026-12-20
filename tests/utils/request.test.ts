@@ -1,4 +1,4 @@
-import request, {assertNoGraphQLErrors, isTooExpensive} from '../../src/utils/request';
+import request, {assertNoGraphQLErrors, isTooExpensive, restRequest} from '../../src/utils/request';
 import axios from 'axios';
 import MockAdapter from 'axios-mock-adapter';
 
@@ -171,6 +171,39 @@ describe('GitHub concurrency gate', () => {
             expect(settled.filter(s => s.status === 'fulfilled')).toHaveLength(12);
             expect(settled.filter(s => s.status === 'rejected')).toHaveLength(2);
             expect(served).toBe(14); // every queued call actually ran — no lost slots
+        } finally {
+            mock.restore();
+        }
+    });
+});
+
+describe('request timeout', () => {
+    // axios has no timeout by default, so a stalled connection to GitHub would hang the run forever.
+    it('sets a timeout on GraphQL requests', async () => {
+        const mock = new MockAdapter(axios);
+        let seen: number | undefined;
+        mock.onPost('https://api.github.com/graphql').reply(config => {
+            seen = config.timeout;
+            return [200, {data: {}}];
+        });
+        try {
+            await request({}, {query: '{ok}'});
+            expect(seen).toBeGreaterThan(0);
+        } finally {
+            mock.restore();
+        }
+    });
+
+    it('sets a timeout on REST requests', async () => {
+        const mock = new MockAdapter(axios);
+        let seen: number | undefined;
+        mock.onGet('https://api.github.com/user').reply(config => {
+            seen = config.timeout;
+            return [200, {}];
+        });
+        try {
+            await restRequest('token', '/user');
+            expect(seen).toBeGreaterThan(0);
         } finally {
             mock.restore();
         }
