@@ -27,7 +27,7 @@
     "dependencies": {
         "@actions/core": "^1.11.1",
         "@sentry/node": "^10.66.0",
-        "@vercel/functions": "^3.7.5",
+        "@vercel/functions": "^3.13.0",
         "axios": "^1.20.0",
         "d3": "^6.7.0",
         "dotenv": "^8.2.0",
